@@ -1,0 +1,6 @@
+# Ignore build output for the backend project
+bin/
+obj/
+
+# Ignore local secret configuration
+appsettings.json

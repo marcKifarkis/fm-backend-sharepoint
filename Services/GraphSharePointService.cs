@@ -7,8 +7,9 @@ using System.Threading.Tasks;
 using Azure.Core;
 using Azure.Identity;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Graph;
-using DmsSharePointApi.Models;
+using DmsSharePointApi.DTOs;
 
 namespace DmsSharePointApi.Services
 {
@@ -19,12 +20,19 @@ namespace DmsSharePointApi.Services
         private readonly GraphServiceClient _graphClient;
         private readonly ClientSecretCredential _credential;
         private readonly HttpClient _httpClient;
+        private readonly IMemoryCache _cache;
+        private readonly ILogger<GraphSharePointService> _logger;
         private readonly string _host;
         private readonly string _sitePath;
         private readonly string _fmHomePage;
+        private readonly SemaphoreSlim _librariesCacheLock = new(1, 1);
+        private int _contentsCacheVersion;
+        private const string LibrariesCacheKey = "sharepoint:libraries";
 
-        public GraphSharePointService(IConfiguration configuration)
+        public GraphSharePointService(IConfiguration configuration, IMemoryCache cache, ILogger<GraphSharePointService> logger)
         {
+            _cache = cache;
+            _logger = logger;
             var tenantId = configuration["AzureAd:TenantId"]!;
             var clientId = configuration["AzureAd:ClientId"]!;
             var clientSecret = configuration["AzureAd:ClientSecret"]!;
@@ -173,6 +181,38 @@ namespace DmsSharePointApi.Services
 
         public async Task<List<DriveDto>> ListLibrariesAsync()
         {
+            if (_cache.TryGetValue(LibrariesCacheKey, out List<DriveDto>? cachedLibraries))
+            {
+                _logger.LogInformation("SharePoint libraries returned from cache. Count: {Count}", cachedLibraries!.Count);
+                return cachedLibraries!;
+            }
+
+            await _librariesCacheLock.WaitAsync();
+            try
+            {
+                if (_cache.TryGetValue(LibrariesCacheKey, out cachedLibraries))
+                {
+                    _logger.LogInformation("SharePoint libraries returned from cache after lock. Count: {Count}", cachedLibraries!.Count);
+                    return cachedLibraries!;
+                }
+
+                var startedAt = System.Diagnostics.Stopwatch.StartNew();
+                var libraries = await LoadLibrariesAsync();
+                _cache.Set(LibrariesCacheKey, libraries, TimeSpan.FromHours(1));
+                _logger.LogInformation(
+                    "SharePoint libraries loaded from Graph in {ElapsedMs} ms. Count: {Count}",
+                    startedAt.ElapsedMilliseconds,
+                    libraries.Count);
+                return libraries;
+            }
+            finally
+            {
+                _librariesCacheLock.Release();
+            }
+        }
+
+        private async Task<List<DriveDto>> LoadLibrariesAsync()
+        {
             var site = await GetSiteAsync();
             if (site?.Id == null)
                 return new List<DriveDto>();
@@ -195,7 +235,8 @@ namespace DmsSharePointApi.Services
                     {
                         Id = drive.Id,
                         Name = drive.Name,
-                        DriveType = drive.DriveType?.ToString()
+                        DriveType = drive.DriveType?.ToString(),
+                        ListId = listId
                     });
                 }
                 catch
@@ -211,21 +252,58 @@ namespace DmsSharePointApi.Services
 
         public async Task<List<SpItemDto>> ListDriveRootChildrenAsync(string driveId, bool recursive = false)
         {
+            var cacheKey = BuildContentsCacheKey(driveId, null, recursive);
+            if (!recursive && _cache.TryGetValue(cacheKey, out List<SpItemDto>? cachedItems))
+            {
+                _logger.LogInformation("SharePoint root contents returned from cache. DriveId: {DriveId}, Count: {Count}", driveId, cachedItems!.Count);
+                return cachedItems!;
+            }
+
+            var startedAt = System.Diagnostics.Stopwatch.StartNew();
             var result = new List<SpItemDto>();
             var page = await _graphClient.Drives[driveId].Root.Children.Request().Top(200).GetAsync();
             await ProcessChildrenPage(driveId, page, result, recursive);
+            if (!recursive)
+            {
+                _cache.Set(cacheKey, result, TimeSpan.FromMinutes(2));
+            }
+            _logger.LogInformation(
+                "SharePoint root contents loaded from Graph in {ElapsedMs} ms. DriveId: {DriveId}, Recursive: {Recursive}, Count: {Count}",
+                startedAt.ElapsedMilliseconds,
+                driveId,
+                recursive,
+                result.Count);
             return result;
         }
 
         public async Task<List<SpItemDto>> ListChildrenByItemIdAsync(string driveId, string itemId, bool recursive = false)
         {
+            var cacheKey = BuildContentsCacheKey(driveId, itemId, recursive);
+            if (!recursive && _cache.TryGetValue(cacheKey, out List<SpItemDto>? cachedItems))
+            {
+                _logger.LogInformation("SharePoint folder contents returned from cache. DriveId: {DriveId}, FolderId: {FolderId}, Count: {Count}", driveId, itemId, cachedItems!.Count);
+                return cachedItems!;
+            }
+
+            var startedAt = System.Diagnostics.Stopwatch.StartNew();
             var result = new List<SpItemDto>();
             var page = await _graphClient.Drives[driveId].Items[itemId].Children.Request().Top(200).GetAsync();
             await ProcessChildrenPage(driveId, page, result, recursive);
+            if (!recursive)
+            {
+                _cache.Set(cacheKey, result, TimeSpan.FromMinutes(2));
+            }
+            _logger.LogInformation(
+                "SharePoint folder contents loaded from Graph in {ElapsedMs} ms. DriveId: {DriveId}, FolderId: {FolderId}, Recursive: {Recursive}, Count: {Count}",
+                startedAt.ElapsedMilliseconds,
+                driveId,
+                itemId,
+                recursive,
+                result.Count);
             return result;
         }
 
-        private async Task ProcessChildrenPage(string driveId, IDriveItemChildrenCollectionPage page, List<SpItemDto> accumulator, bool recursive)
+        private async Task ProcessChildrenPage(string driveId, IDriveItemChildrenCollectionPage? page, List<SpItemDto> accumulator, bool recursive)
         {
             while (page != null)
             {
@@ -275,6 +353,95 @@ namespace DmsSharePointApi.Services
             return previewInfo.GetUrl;
         }
 
+        public async Task<DriveDto> CreateLibraryAsync(string name)
+        {
+            var site = await GetSiteAsync();
+            if (site?.Id == null)
+                throw new InvalidOperationException("Unable to resolve the SharePoint site.");
+
+            var createdList = await _graphClient.Sites[site.Id].Lists.Request().AddAsync(new Microsoft.Graph.List
+            {
+                DisplayName = name
+            });
+            var drive = await _graphClient.Sites[site.Id].Lists[createdList.Id].Drive.Request().GetAsync();
+            _cache.Remove(LibrariesCacheKey);
+
+            return new DriveDto
+            {
+                Id = drive.Id,
+                Name = drive.Name,
+                DriveType = drive.DriveType?.ToString(),
+                ListId = createdList.Id
+            };
+        }
+
+        public async Task<DriveDto> RenameLibraryAsync(string driveId, string newName)
+        {
+            var site = await GetSiteAsync();
+            if (site?.Id == null)
+                throw new InvalidOperationException("Unable to resolve the SharePoint site.");
+
+            var listMetadata = await _graphClient.Drives[driveId].List.Request().GetAsync();
+            var updatedList = await _graphClient.Sites[site.Id].Lists[listMetadata.Id].Request().UpdateAsync(new Microsoft.Graph.List
+            {
+                DisplayName = newName
+            });
+            var drive = await _graphClient.Sites[site.Id].Lists[updatedList.Id].Drive.Request().GetAsync();
+            _cache.Remove(LibrariesCacheKey);
+
+            return new DriveDto
+            {
+                Id = drive.Id,
+                Name = drive.Name,
+                DriveType = drive.DriveType?.ToString(),
+                ListId = updatedList.Id
+            };
+        }
+
+        public async Task DeleteLibraryAsync(string driveId)
+        {
+            var site = await GetSiteAsync();
+            if (site?.Id == null)
+                throw new InvalidOperationException("Unable to resolve the SharePoint site.");
+
+            var listMetadata = await _graphClient.Drives[driveId].List.Request().GetAsync();
+            await _graphClient.Sites[site.Id].Lists[listMetadata.Id].Request().DeleteAsync();
+            _cache.Remove(LibrariesCacheKey);
+        }
+
+        public async Task<SpItemDto> CreateFolderAsync(string driveId, string? parentFolderId, string folderName)
+        {
+            var parentReference = string.IsNullOrEmpty(parentFolderId) ? "root" : parentFolderId;
+            var folder = new DriveItem
+            {
+                Name = folderName,
+                Folder = new Folder { },
+            };
+
+            var createdItem = await _graphClient.Drives[driveId].Items[parentReference].Children.Request().AddAsync(folder);
+            InvalidateContentsCache();
+
+            return MapDriveItem(createdItem);
+        }
+
+        public async Task<SpItemDto> RenameItemAsync(string driveId, string itemId, string newName)
+        {
+            var updatedItem = new DriveItem
+            {
+                Name = newName
+            };
+
+            var renamedItem = await _graphClient.Drives[driveId].Items[itemId].Request().UpdateAsync(updatedItem);
+            InvalidateContentsCache();
+            return MapDriveItem(renamedItem);
+        }
+
+        public async Task DeleteItemAsync(string driveId, string itemId)
+        {
+            await _graphClient.Drives[driveId].Items[itemId].Request().DeleteAsync();
+            InvalidateContentsCache();
+        }
+
         public async Task<SpItemDto> UploadFileAsync(string driveId, string? folderId, string fileName, System.IO.Stream fileStream)
         {
             var targetFolderId = string.IsNullOrEmpty(folderId) ? "root" : folderId;
@@ -283,18 +450,34 @@ namespace DmsSharePointApi.Services
                 .Content
                 .Request()
                 .PutAsync<DriveItem>(fileStream);
+            InvalidateContentsCache();
 
+            return MapDriveItem(uploadedItem);
+        }
+
+        private string BuildContentsCacheKey(string driveId, string? folderId, bool recursive)
+        {
+            return $"sharepoint:contents:{_contentsCacheVersion}:{driveId}:{folderId ?? "root"}:{recursive}";
+        }
+
+        private void InvalidateContentsCache()
+        {
+            Interlocked.Increment(ref _contentsCacheVersion);
+        }
+
+        private static SpItemDto MapDriveItem(DriveItem item)
+        {
             return new SpItemDto
             {
-                Id = uploadedItem.Id,
-                Name = uploadedItem.Name,
-                WebUrl = uploadedItem.WebUrl,
-                IsFolder = uploadedItem.Folder != null,
-                Size = uploadedItem.Size,
-                CreatedDateTime = uploadedItem.CreatedDateTime,
-                LastModifiedDateTime = uploadedItem.LastModifiedDateTime,
-                ParentReference = uploadedItem.ParentReference?.Id,
-                Extension = uploadedItem.Folder != null ? "folder" : System.IO.Path.GetExtension(uploadedItem.Name)?.TrimStart('.')
+                Id = item.Id,
+                Name = item.Name,
+                WebUrl = item.WebUrl,
+                IsFolder = item.Folder != null,
+                Size = item.Size,
+                CreatedDateTime = item.CreatedDateTime,
+                LastModifiedDateTime = item.LastModifiedDateTime,
+                ParentReference = item.ParentReference?.Id,
+                Extension = item.Folder != null ? "folder" : System.IO.Path.GetExtension(item.Name)?.TrimStart('.')
             };
         }
     }

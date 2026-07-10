@@ -1,20 +1,19 @@
-using DmsSharePointApi.Data;
+using System.Data;
 using DmsSharePointApi.DTOs;
-using DmsSharePointApi.Models;
-using Microsoft.EntityFrameworkCore;
+using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Caching.Memory;
 
 namespace DmsSharePointApi.Services
 {
     public class CommitteeService
     {
-        private readonly ApplicationDbContext _db;
+        private readonly IConfiguration _configuration;
         private readonly IMemoryCache _cache;
         private readonly ILogger<CommitteeService> _logger;
 
-        public CommitteeService(ApplicationDbContext db, IMemoryCache cache, ILogger<CommitteeService> logger)
+        public CommitteeService(IConfiguration configuration, IMemoryCache cache, ILogger<CommitteeService> logger)
         {
-            _db = db;
+            _configuration = configuration;
             _cache = cache;
             _logger = logger;
         }
@@ -29,18 +28,21 @@ namespace DmsSharePointApi.Services
             }
 
             var startedAt = System.Diagnostics.Stopwatch.StartNew();
-            var query = _db.Committees.AsNoTracking();
-            if (!includeInactive)
-            {
-                query = query.Where(c => c.IsActive);
-            }
+            var committees = new List<CommitteeDto>();
 
-            var committees = await query
-                .OrderBy(c => c.ParentCommitteeId)
-                .ThenBy(c => c.SortOrder)
-                .ThenBy(c => c.CommitteeName)
-                .Select(c => Map(c))
-                .ToListAsync();
+            await using var connection = CreateConnection();
+            await connection.OpenAsync();
+            await using var command = new SqlCommand("dbo.usp_GetCommittees", connection)
+            {
+                CommandType = CommandType.StoredProcedure
+            };
+            command.Parameters.AddWithValue("@IncludeInactive", includeInactive);
+
+            await using var reader = await command.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
+            {
+                committees.Add(Map(reader));
+            }
 
             _cache.Set(cacheKey, committees, TimeSpan.FromMinutes(10));
             _logger.LogInformation(
@@ -54,48 +56,96 @@ namespace DmsSharePointApi.Services
 
         public async Task<CommitteeDto?> GetByIdAsync(int id)
         {
-            var committee = await _db.Committees.AsNoTracking()
-                .FirstOrDefaultAsync(c => c.CommitteeId == id);
+            await using var connection = CreateConnection();
+            await connection.OpenAsync();
+            await using var command = new SqlCommand("dbo.usp_GetCommitteeById", connection)
+            {
+                CommandType = CommandType.StoredProcedure
+            };
+            command.Parameters.AddWithValue("@CommitteeId", id);
 
-            return committee == null ? null : Map(committee);
+            await using var reader = await command.ExecuteReaderAsync();
+            if (!await reader.ReadAsync())
+            {
+                return null;
+            }
+
+            return Map(reader);
         }
 
         public async Task<CommitteeDto> CreateAsync(SaveCommitteeRequest request)
         {
-            var committee = new Committee();
-            Apply(committee, request);
-            _db.Committees.Add(committee);
-            await _db.SaveChangesAsync();
+            ValidateRequest(request);
+
+            await using var connection = CreateConnection();
+            await connection.OpenAsync();
+            await using var command = new SqlCommand("dbo.usp_CreateCommittee", connection)
+            {
+                CommandType = CommandType.StoredProcedure
+            };
+
+            AddCommonParameters(command, request);
+
+            var insertedId = Convert.ToInt32(await command.ExecuteScalarAsync());
             ClearCommitteeCache();
-            return Map(committee);
+            return (await GetByIdAsync(insertedId))!;
         }
 
         public async Task<CommitteeDto?> UpdateAsync(int id, SaveCommitteeRequest request)
         {
-            var committee = await _db.Committees.FirstOrDefaultAsync(c => c.CommitteeId == id);
-            if (committee == null)
-                return null;
+            ValidateRequest(request);
 
-            Apply(committee, request);
-            await _db.SaveChangesAsync();
-            ClearCommitteeCache();
-            return Map(committee);
+            try
+            {
+                await using var connection = CreateConnection();
+                await connection.OpenAsync();
+                await using var command = new SqlCommand("dbo.usp_UpdateCommittee", connection)
+                {
+                    CommandType = CommandType.StoredProcedure
+                };
+
+                command.Parameters.AddWithValue("@CommitteeId", id);
+                AddCommonParameters(command, request);
+
+                await using var reader = await command.ExecuteReaderAsync();
+                if (!await reader.ReadAsync())
+                {
+                    return null;
+                }
+
+                ClearCommitteeCache();
+                return Map(reader);
+            }
+            catch (SqlException ex) when (ex.Number == 50001)
+            {
+                return null;
+            }
         }
 
         public async Task<bool> DeleteAsync(int id)
         {
-            var committee = await _db.Committees.FirstOrDefaultAsync(c => c.CommitteeId == id);
-            if (committee == null)
-                return false;
+            try
+            {
+                await using var connection = CreateConnection();
+                await connection.OpenAsync();
+                await using var command = new SqlCommand("dbo.usp_DeleteCommittee", connection)
+                {
+                    CommandType = CommandType.StoredProcedure
+                };
+                command.Parameters.AddWithValue("@CommitteeId", id);
 
-            var hasChildren = await _db.Committees.AnyAsync(c => c.ParentCommitteeId == id);
-            if (hasChildren)
+                await command.ExecuteNonQueryAsync();
+                ClearCommitteeCache();
+                return true;
+            }
+            catch (SqlException ex) when (ex.Number == 50002)
+            {
                 throw new InvalidOperationException("Delete child committees before deleting this committee.");
-
-            _db.Committees.Remove(committee);
-            await _db.SaveChangesAsync();
-            ClearCommitteeCache();
-            return true;
+            }
+            catch (SqlException ex) when (ex.Number == 50003)
+            {
+                return false;
+            }
         }
 
         private void ClearCommitteeCache()
@@ -104,33 +154,46 @@ namespace DmsSharePointApi.Services
             _cache.Remove("committees:all");
         }
 
-        private static void Apply(Committee committee, SaveCommitteeRequest request)
+        private static void ValidateRequest(SaveCommitteeRequest? request)
         {
             if (request == null || string.IsNullOrWhiteSpace(request.CommitteeName))
                 throw new InvalidOperationException("Committee name is required.");
-
-            committee.CommitteeName = request.CommitteeName?.Trim()
-                ?? throw new InvalidOperationException("Committee name is required.");
-            committee.Description = request.Description?.Trim();
-            committee.ParentCommitteeId = request.ParentCommitteeId;
-            committee.SortOrder = request.SortOrder;
-            committee.IconKey = request.IconKey?.Trim();
-            committee.ColorHex = request.ColorHex?.Trim();
-            committee.IsActive = request.IsActive;
         }
 
-        private static CommitteeDto Map(Committee committee)
+        private static void AddCommonParameters(SqlCommand command, SaveCommitteeRequest request)
+        {
+            command.Parameters.AddWithValue("@CommitteeName", request.CommitteeName!.Trim());
+            command.Parameters.AddWithValue("@Description", (object?)request.Description?.Trim() ?? DBNull.Value);
+            command.Parameters.AddWithValue("@ParentCommitteeId", (object?)request.ParentCommitteeId ?? DBNull.Value);
+            command.Parameters.AddWithValue("@SortOrder", request.SortOrder);
+            command.Parameters.AddWithValue("@IconKey", (object?)request.IconKey?.Trim() ?? DBNull.Value);
+            command.Parameters.AddWithValue("@ColorHex", (object?)request.ColorHex?.Trim() ?? DBNull.Value);
+            command.Parameters.AddWithValue("@IsActive", request.IsActive);
+        }
+
+        private SqlConnection CreateConnection()
+        {
+            var connectionString = _configuration.GetConnectionString("DefaultConnection");
+            if (string.IsNullOrWhiteSpace(connectionString))
+            {
+                throw new InvalidOperationException("DefaultConnection is not configured.");
+            }
+
+            return new SqlConnection(connectionString);
+        }
+
+        private static CommitteeDto Map(SqlDataReader reader)
         {
             return new CommitteeDto
             {
-                CommitteeId = committee.CommitteeId,
-                CommitteeName = committee.CommitteeName ?? "",
-                Description = committee.Description,
-                ParentCommitteeId = committee.ParentCommitteeId,
-                SortOrder = committee.SortOrder,
-                IconKey = committee.IconKey,
-                ColorHex = committee.ColorHex,
-                IsActive = committee.IsActive
+                CommitteeId = reader.GetInt32(reader.GetOrdinal("CommitteeId")),
+                CommitteeName = reader.IsDBNull(reader.GetOrdinal("CommitteeName")) ? string.Empty : reader.GetString(reader.GetOrdinal("CommitteeName")),
+                Description = reader.IsDBNull(reader.GetOrdinal("Description")) ? null : reader.GetString(reader.GetOrdinal("Description")),
+                ParentCommitteeId = reader.IsDBNull(reader.GetOrdinal("ParentCommitteeId")) ? null : reader.GetInt32(reader.GetOrdinal("ParentCommitteeId")),
+                SortOrder = reader.GetInt32(reader.GetOrdinal("SortOrder")),
+                IconKey = reader.IsDBNull(reader.GetOrdinal("IconKey")) ? null : reader.GetString(reader.GetOrdinal("IconKey")),
+                ColorHex = reader.IsDBNull(reader.GetOrdinal("ColorHex")) ? null : reader.GetString(reader.GetOrdinal("ColorHex")),
+                IsActive = reader.GetBoolean(reader.GetOrdinal("IsActive"))
             };
         }
     }

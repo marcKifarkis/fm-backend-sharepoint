@@ -20,13 +20,8 @@ namespace DmsSharePointApi.Controllers
         [HttpGet]
         public async Task<ActionResult<ApiResponse<List<CommitteeDto>>>> GetAll([FromQuery] bool includeInactive = false)
         {
-            var startedAt = System.Diagnostics.Stopwatch.StartNew();
             var committees = await _committeeService.GetAllAsync(includeInactive);
-            _logger.LogInformation(
-                "GET /api/committee completed in {ElapsedMs} ms. IncludeInactive: {IncludeInactive}, Count: {Count}",
-                startedAt.ElapsedMilliseconds,
-                includeInactive,
-                committees.Count);
+            
             return Ok(ApiResponse<List<CommitteeDto>>.Ok(committees));
         }
 
